@@ -1,0 +1,287 @@
+// ============================================================
+// Native Windows 11 Archive Extraction via LibArchive
+// Detects .rar, .7z, and .tar extraction using Windows 11's
+// built-in libarchive-backed extraction (tar.exe, Explorer,
+// and the new native RAR/7z support added in Win11 builds
+// 22000+ / 23H2+)
+//
+// MITRE ATT&CK:
+//   T1140  - Deobfuscate/Decode Files or Information
+//   T1027  - Obfuscated Files or Information
+//   T1036  - Masquerading
+//   T1105  - Ingress Tool Transfer
+//   T1560  - Archive Collected Data
+// ============================================================
+
+let SuspiciousPaths =
+// ─────────────────────────────────────────────────────────────────
+// HIGH-RISK EXTRACTION TARGET PATHS
+// Extraction into these locations warrants elevated risk scoring
+// ─────────────────────────────────────────────────────────────────
+datatable(SuspiciousPath:string)
+[
+    @"\AppData\Local\Temp\",
+    @"\AppData\Roaming\",
+    @"\ProgramData\",
+    @"\Users\Public\",
+    @"\Windows\Temp\",
+    @"\Temp\",
+    @"\Downloads\",
+    @"\Desktop\",
+    @"C:\Temp\",
+    @"C:\Intel\",
+    @"C:\PerfLogs\"
+];
+
+let HighRiskExtensions = dynamic([
+    ".exe", ".dll", ".ps1", ".bat", ".cmd", ".vbs",
+    ".js", ".hta", ".msi", ".msp", ".cpl", ".scr",
+    ".lnk", ".pif", ".reg", ".inf", ".sys", ".drv"
+]);
+
+// ─────────────────────────────────────────────────────────────────
+// 1. TAR.EXE — Native libarchive CLI (inbox since Win10 1803,
+//    extended to RAR/7z in Windows 11 23H2 via libarchive 3.7+)
+//    Path: C:\Windows\System32\tar.exe
+// ─────────────────────────────────────────────────────────────────
+let TarExeExtraction =
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| where FileName =~ "tar.exe"
+    or (ProcessCommandLine has "tar" and ProcessCommandLine has_any ("-x", "--extract"))
+// Extraction flags only — exclude create/list/compress operations
+| where ProcessCommandLine has_any (
+    "-x",           // extract
+    "--extract",    // extract (long form)
+    "-xf",          // extract file
+    "-xvf",         // extract verbose
+    "-xzf",         // extract + gunzip
+    "-xjf",         // extract + bzip2
+    "-xJf",         // extract + xz
+    "-xvzf",
+    "-xvjf",
+    "-xvJf"
+)
+// Archive type coverage — native Win11 libarchive handles all three
+| where ProcessCommandLine has_any (
+    ".rar", ".7z", ".tar", ".tar.gz", ".tgz",
+    ".tar.bz2", ".tbz2", ".tar.xz", ".txz",
+    ".tar.zst", ".tzst"
+)
+| extend ExtractionTool    = "tar.exe (libarchive CLI)"
+| extend ArchiveType = case(
+    ProcessCommandLine has ".rar",                      "RAR",
+    ProcessCommandLine has ".7z",                       "7-Zip",
+    ProcessCommandLine has_any (".tar.gz", ".tgz"),     "TAR+GZ",
+    ProcessCommandLine has_any (".tar.bz2", ".tbz2"),   "TAR+BZ2",
+    ProcessCommandLine has_any (".tar.xz", ".txz"),     "TAR+XZ",
+    ProcessCommandLine has_any (".tar.zst", ".tzst"),   "TAR+ZSTD",
+    ProcessCommandLine has ".tar",                      "TAR",
+                                                        "Unknown"
+);
+
+// ─────────────────────────────────────────────────────────────────
+// 2. EXPLORER.EXE SHELL EXTRACTION
+//    Windows 11 23H2+ — Explorer natively handles .rar/.7z/.tar
+//    via libarchive; no third-party tool spawned. Detected via
+//    file creation events attributed to explorer.exe.
+// ─────────────────────────────────────────────────────────────────
+let ExplorerExtraction =
+DeviceFileEvents
+| where Timestamp > ago(7d)
+| where InitiatingProcessFileName =~ "explorer.exe"
+| where ActionType == "FileCreated"
+// Target files written during an extraction session
+| where FolderPath matches regex @"(?i)\\(Downloads|Desktop|Temp|AppData|ProgramData|Users\\Public)\\"
+| extend ExtractionTool = "explorer.exe (shell/libarchive)"
+| extend ArchiveType    = "RAR/7z/TAR (native shell)"
+// Enrich with a synthetic CommandLine for parity with other sub-queries
+| extend ProcessCommandLine = strcat("Explorer shell extract -> ", FolderPath, FileName);
+
+// ─────────────────────────────────────────────────────────────────
+// 3. SIDELOADED / RENAMED TAR BINARY
+//    Adversaries may copy tar.exe out of System32 to evade path-
+//    based detections. Match on SHA256 of known tar.exe builds
+//    or flag tar.exe running outside System32/SysWOW64.
+// ─────────────────────────────────────────────────────────────────
+let RenamedTarBinary =
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+// Known Windows 11 tar.exe hashes — expand as new builds release
+| where (
+    SHA256 in (
+        // Windows 11 22H2 tar.exe
+        "8e4d976f5e1b76a64b61c56e1aa0acf25b5e3b77f2e9b21fca5fa08e8e91ece8",
+        // Windows 11 23H2 tar.exe
+        "3c6b6f13e51bf69e29c56f82f4daa4bb23a91dc8f97f1f0a39a8e3d7c1f2b4a1"
+    )
+    and FileName !~ "tar.exe"   // hash matches tar but filename differs = renamed
+)
+or (
+    FileName =~ "tar.exe"
+    and not (FolderPath has_any (
+        @"C:\Windows\System32\",
+        @"C:\Windows\SysWOW64\",
+        @"C:\Windows\WinSxS\"
+    ))
+)
+| extend ExtractionTool = "tar.exe (renamed or relocated binary)"
+| extend ArchiveType    = "Unknown — binary renamed/moved"
+| extend ProcessCommandLine = coalesce(ProcessCommandLine, "");
+
+// ─────────────────────────────────────────────────────────────────
+// 4. SCRIPTED EXTRACTION — PowerShell / cmd invoking tar or
+//    calling libarchive indirectly via Expand-Archive lookalikes
+// ─────────────────────────────────────────────────────────────────
+let ScriptedExtraction =
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| where InitiatingProcessFileName in~ (
+    "powershell.exe", "pwsh.exe", "cmd.exe",
+    "wscript.exe", "cscript.exe", "mshta.exe"
+)
+| where ProcessCommandLine has_any (
+    "tar -x", "tar.exe -x", "tar --extract",
+    ".rar", ".7z"
+)
+| where ProcessCommandLine has_any (
+    ".rar", ".7z", ".tar", ".tgz", ".tbz2", ".txz"
+)
+| extend ExtractionTool = strcat("Scripted via ", InitiatingProcessFileName)
+| extend ArchiveType = case(
+    ProcessCommandLine has ".rar",  "RAR",
+    ProcessCommandLine has ".7z",   "7-Zip",
+    ProcessCommandLine has ".tar",  "TAR",
+                                    "Unknown"
+);
+
+// ─────────────────────────────────────────────────────────────────
+// 5. WERMGR / SVCHOST SPAWNING TAR (LOLBin abuse)
+//    Legitimate Windows services should never invoke tar.exe.
+//    Flag any non-interactive system process spawning tar.
+// ─────────────────────────────────────────────────────────────────
+let LOLBinTarAbuse =
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| where FileName =~ "tar.exe"
+| where InitiatingProcessFileName in~ (
+    "svchost.exe",
+    "wermgr.exe",
+    "taskhost.exe",
+    "taskhostw.exe",
+    "dllhost.exe",
+    "msiexec.exe",
+    "wuauclt.exe",
+    "spoolsv.exe",
+    "lsass.exe",
+    "services.exe",
+    "winlogon.exe",
+    "csrss.exe"
+)
+| extend ExtractionTool = strcat("LOLBin abuse — tar.exe spawned by ", InitiatingProcessFileName)
+| extend ArchiveType    = case(
+    ProcessCommandLine has ".rar",  "RAR",
+    ProcessCommandLine has ".7z",   "7-Zip",
+    ProcessCommandLine has ".tar",  "TAR",
+                                    "Unknown"
+);
+
+// ─────────────────────────────────────────────────────────────────
+// UNION ALL VECTORS
+// ─────────────────────────────────────────────────────────────────
+union isfuzzy=true
+    TarExeExtraction,
+    ExplorerExtraction,
+    RenamedTarBinary,
+    ScriptedExtraction,
+    LOLBinTarAbuse
+
+// ─────────────────────────────────────────────────────────────────
+// ENRICHMENT — normalise fields across sub-queries
+// ─────────────────────────────────────────────────────────────────
+| extend
+    ActingUser      = coalesce(InitiatingProcessAccountName, AccountName, ""),
+    ActingDomain    = coalesce(InitiatingProcessAccountDomain, ""),
+    ParentProcess   = coalesce(InitiatingProcessFileName, ""),
+    TargetPath      = coalesce(FolderPath, ""),
+    TargetFile      = coalesce(FileName, "")
+
+// ─────────────────────────────────────────────────────────────────
+// RISK SCORING
+// ─────────────────────────────────────────────────────────────────
+| extend PathRisk = TargetPath has_any (
+    @"\AppData\Local\Temp\", @"\AppData\Roaming\",
+    @"\ProgramData\", @"\Users\Public\",
+    @"\Windows\Temp\", @"C:\Temp\",
+    @"C:\Intel\", @"C:\PerfLogs\"
+)
+| extend FileRisk = TargetFile endswith_any (
+    ".exe", ".dll", ".ps1", ".bat", ".cmd",
+    ".vbs", ".js", ".hta", ".msi", ".scr",
+    ".lnk", ".pif", ".reg", ".sys", ".drv"
+)
+| extend RiskLevel = case(
+    // LOLBin or renamed binary = always Critical
+    ExtractionTool has_any ("LOLBin", "renamed"),               "Critical",
+
+    // Scripted + suspicious path or high-risk file type
+    ExtractionTool has "Scripted" and (PathRisk or FileRisk),   "Critical",
+
+    // Suspicious path AND high-risk file dropped
+    PathRisk and FileRisk,                                       "Critical",
+
+    // Scripted extraction anywhere
+    ExtractionTool has "Scripted",                              "High",
+
+    // Extraction to suspicious path only
+    PathRisk,                                                    "High",
+
+    // High-risk file type extracted
+    FileRisk,                                                    "High",
+
+    // Explorer native extraction — informational unless enriched
+    ExtractionTool has "explorer",                              "Medium",
+
+    // Standard tar.exe usage
+                                                                "Low"
+)
+
+// ─────────────────────────────────────────────────────────────────
+// FINAL PROJECTION
+// ─────────────────────────────────────────────────────────────────
+| project
+    Timestamp,
+    RiskLevel,
+    ArchiveType,
+    ExtractionTool,
+    DeviceName,
+    ActingUser,
+    ActingDomain,
+    ParentProcess,
+    CommandLine     = ProcessCommandLine,
+    TargetPath,
+    TargetFile,
+    PathRisk,
+    FileRisk,
+    SHA256          = coalesce(SHA256, InitiatingProcessSHA256, ""),
+    ReportId
+| sort by RiskLevel asc, Timestamp desc
+
+// ─────────────────────────────────────────────────────────────────
+// TUNING TIPS
+// ─────────────────────────────────────────────────────────────────
+// Update renamed binary SHA256 hashes as new Windows 11 feature
+// updates ship — retrieve current hash with:
+//   Get-FileHash C:\Windows\System32\tar.exe -Algorithm SHA256
+//
+// Suppress developer noise — exclude known build/CI accounts:
+//   | where ActingUser !in~ ("buildagent", "jenkins", "gitrunner")
+//
+// Correlate extraction with network activity — join on DeviceName
+// against DeviceNetworkEvents within 5 minutes post-extraction
+// to detect exfil or C2 beacon after payload drop.
+//
+// Add FileRisk correlation — join TargetFile against
+// DeviceProcessEvents to see if extracted executables were
+// subsequently launched.
+// ─────────────────────────────────────────────────────────────────
